@@ -1,0 +1,654 @@
+#include <stdint.h>
+#include <stdbool.h>
+#include "tm4c123gh6pm.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
+
+#define HOLD_MS          400U
+#define DEBOUNCE_TICKS   4U      /* 4 x 5 ms = 20 ms debounce */
+
+/* ============================================================
+ *  PIN DEFINITIONS
+ *  Buttons: pull-UP, so pressed = 0 (active-low)
+ * ============================================================ */
+#define PIN_CLOSE_LIMIT  (1U << 0)   /* PB0 */
+#define PIN_OPEN_LIMIT   (1U << 1)   /* PB1 */
+#define PIN_DRIVER_OPEN  (1U << 2)   /* PB2 */
+#define PIN_DRIVER_CLOSE (1U << 3)   /* PB3 */
+#define PIN_GUARD_CLOSE  (1U << 4)   /* PB4 */
+#define PIN_OBSTACLE     (1U << 5)   /* PB5 */
+#define PIN_GUARD_OPEN   (1U << 6)   /* PB6 */
+#define BTN_ALL_MASK     (0x7FU)
+
+#define LED_RED          (1U << 1)   /* PF1 */
+#define LED_BLUE         (1U << 2)   /* PF2 */
+#define LED_GREEN        (1U << 3)   /* PF3 */
+
+typedef enum {
+    STATE_IDLE_CLOSED,
+    STATE_IDLE_OPEN,
+    STATE_OPENING,
+    STATE_CLOSING,
+    STATE_STOPPED_MIDWAY,
+    STATE_REVERSING
+} GateState_t;
+
+typedef enum {
+    EVT_DRIVER_OPEN,
+    EVT_DRIVER_CLOSE,
+    EVT_GUARD_OPEN,
+    EVT_GUARD_CLOSE,
+    EVT_OPEN_LIMIT,
+    EVT_CLOSE_LIMIT,
+    EVT_OBSTACLE,
+    EVT_CONFLICT_STOP,
+    EVT_DRIVER_OPEN_REL,
+    EVT_DRIVER_CLOSE_REL,
+    EVT_GUARD_OPEN_REL,
+    EVT_GUARD_CLOSE_REL,
+} GateEvent_t;
+
+typedef enum {
+    LED_CMD_OFF   = 0,
+    LED_CMD_RED   = 1,
+    LED_CMD_GREEN = 2,
+} LedCmd_t;
+
+
+static volatile GateState_t gGateState = STATE_IDLE_CLOSED;
+
+static QueueHandle_t     xEventQueue;
+static QueueHandle_t     xLEDQueue;
+static SemaphoreHandle_t xObstacleSem;
+static SemaphoreHandle_t xLimitSem;
+static SemaphoreHandle_t xStateMutex;
+
+/* ============================================================
+ *  MINIMAL UART  (PA0=RX, PA1=TX, 115200 8-N-1, 16 MHz clock)
+ *  No external libraries — pure register writes.
+ * ============================================================ */
+static void UART_Init(void)
+{
+    SYSCTL_RCGCUART_R |= 0x01U;          /* UART0 clock */
+    SYSCTL_RCGCGPIO_R |= 0x01U;          /* GPIOA clock */
+    while ((SYSCTL_PRGPIO_R & 0x01U) == 0) { }
+		
+		UART0_CC_R = 0x05;
+
+    UART0_CTL_R  &= ~0x01U;              /* disable UART0 before config */
+    /* BRD = 16,000,000 / (16 * 115200) = 8.6805...
+       IBRD = 8,  FBRD = round(0.6805 * 64) = 44          */
+    UART0_IBRD_R = 8U;
+		UART0_FBRD_R = 44U;
+    UART0_LCRH_R  = 0x70U;               /* 8-bit, no parity, 1 stop, no FIFO */
+    UART0_CTL_R   = 0x301U;              /* enable UART0, TX, RX */
+
+    GPIO_PORTA_AFSEL_R |=  0x03U;
+    GPIO_PORTA_PCTL_R   = (GPIO_PORTA_PCTL_R & ~0xFFU) | 0x11U;
+    GPIO_PORTA_DEN_R   |=  0x03U;
+    GPIO_PORTA_AMSEL_R &= ~0x03U;
+}
+
+static void UART_SendChar(char c)
+{
+    while (UART0_FR_R & 0x20U) { }       /* wait while TX FIFO full */
+    UART0_DR_R = (uint32_t)c;
+}
+
+static void UART_Print(const char *s)
+{
+    while (*s)
+    {
+        if (*s == '\n') UART_SendChar('\r');
+        UART_SendChar(*s++);
+    }
+}
+
+/* ============================================================
+ *  STATE / LED HELPERS
+ * ============================================================ */
+static GateState_t GetState(void)
+{
+    GateState_t s;
+    xSemaphoreTake(xStateMutex, portMAX_DELAY);
+    s = gGateState;
+    xSemaphoreGive(xStateMutex);
+    return s;
+}
+
+static void SetState(GateState_t s)
+{
+    xSemaphoreTake(xStateMutex, portMAX_DELAY);
+    gGateState = s;
+    xSemaphoreGive(xStateMutex);
+}
+
+static void LED_Apply(LedCmd_t cmd)
+{
+    uint32_t v = GPIO_PORTF_DATA_R & ~(LED_RED | LED_GREEN);
+    if (cmd == LED_CMD_RED)   v |= LED_RED;
+    if (cmd == LED_CMD_GREEN) v |= LED_GREEN;
+    GPIO_PORTF_DATA_R = v;
+}
+
+static void SendLED(LedCmd_t cmd)
+{
+    xQueueSend(xLEDQueue, &cmd, 0);
+}
+
+/* ============================================================
+ *  GPIO INIT
+ * ============================================================ */
+static void GPIO_Init(void)
+{
+    SYSCTL_RCGCGPIO_R |= 0x22U;
+    while ((SYSCTL_PRGPIO_R & 0x22U) != 0x22U) { }
+
+    GPIO_PORTF_LOCK_R  = 0x4C4F434BU;
+    GPIO_PORTF_CR_R   |= (LED_RED | LED_GREEN | LED_BLUE);
+    GPIO_PORTF_AMSEL_R &= ~(LED_RED | LED_GREEN | LED_BLUE);
+    GPIO_PORTF_AFSEL_R &= ~(LED_RED | LED_GREEN | LED_BLUE);
+    GPIO_PORTF_DIR_R   |=  (LED_RED | LED_GREEN | LED_BLUE);
+    GPIO_PORTF_DEN_R   |=  (LED_RED | LED_GREEN | LED_BLUE);
+    GPIO_PORTF_DATA_R  &= ~(LED_RED | LED_GREEN | LED_BLUE);
+
+    GPIO_PORTB_AMSEL_R &= ~BTN_ALL_MASK;
+    GPIO_PORTB_AFSEL_R &= ~BTN_ALL_MASK;
+    GPIO_PORTB_DIR_R   &= ~BTN_ALL_MASK;
+    GPIO_PORTB_PUR_R   |=  BTN_ALL_MASK;
+    GPIO_PORTB_DEN_R   |=  BTN_ALL_MASK;
+
+    GPIO_PORTF_DATA_R = LED_GREEN;
+    for (volatile int i = 0; i < 800000; i++) { }
+    GPIO_PORTF_DATA_R = 0;
+}
+
+/* ============================================================
+ *  TASKS
+ * ============================================================ */
+static void SafetyTask(void *pvParameters)
+{
+    uint32_t prev = 1U;
+
+    for (;;)
+    {
+        uint32_t cur = (GPIO_PORTB_DATA_R & PIN_OBSTACLE) ? 0U : 1U;
+
+        if (cur && !prev)
+        {
+            if (GetState() == STATE_CLOSING)
+            {
+                UART_Print("[SAFETY] Obstacle detected while closing! Triggering reverse.\n");
+                xSemaphoreGive(xObstacleSem);
+                GateEvent_t e = EVT_OBSTACLE;
+                xQueueSendToFront(xEventQueue, &e, 0);
+            }
+            else
+            {
+                UART_Print("[SAFETY] Obstacle pressed (ignored - gate not closing).\n");
+            }
+        }
+        prev = cur;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+typedef struct {
+    uint32_t    mask;
+    GateEvent_t pressEvt;
+    GateEvent_t relEvt;
+    bool        sendRel;
+    bool        isLimit;
+    bool        isObstacle;
+} BtnInfo_t;
+
+static const BtnInfo_t kBtns[] = {
+  { PIN_CLOSE_LIMIT,  EVT_CLOSE_LIMIT,  EVT_CONFLICT_STOP,    false, true,  false },
+  { PIN_OPEN_LIMIT,   EVT_OPEN_LIMIT,   EVT_CONFLICT_STOP,    false, true,  false },
+  { PIN_DRIVER_OPEN,  EVT_DRIVER_OPEN,  EVT_DRIVER_OPEN_REL,  true,  false, false },
+  { PIN_DRIVER_CLOSE, EVT_DRIVER_CLOSE, EVT_DRIVER_CLOSE_REL, true,  false, false },
+  { PIN_GUARD_OPEN,   EVT_GUARD_OPEN,   EVT_GUARD_OPEN_REL,   true,  false, false },
+  { PIN_GUARD_CLOSE,  EVT_GUARD_CLOSE,  EVT_GUARD_CLOSE_REL,  true,  false, false },
+  { PIN_OBSTACLE,     EVT_OBSTACLE,     EVT_CONFLICT_STOP,    false, false, true  },
+};
+#define NUM_BTNS  (sizeof(kBtns)/sizeof(kBtns[0]))
+
+static void InputTask(void *pvParameters)
+{
+    uint32_t debCnt[NUM_BTNS] = {0};
+    uint32_t debState = 0U;
+
+    for (;;)
+    {
+        uint32_t raw = (~GPIO_PORTB_DATA_R) & BTN_ALL_MASK;
+
+        uint32_t i;
+        for (i = 0; i < NUM_BTNS; i++)
+        {
+            uint32_t mask   = kBtns[i].mask;
+            uint32_t rawBit = raw      & mask;
+            uint32_t debBit = debState & mask;
+
+            if (rawBit != debBit)
+            {
+                if (++debCnt[i] >= DEBOUNCE_TICKS)
+                {
+                    debCnt[i] = 0U;
+
+                    if (rawBit)
+                    {
+                        debState |= mask;
+                        if (kBtns[i].isObstacle) continue;
+
+                        bool conflict = false;
+                        if (mask == PIN_DRIVER_OPEN  && (debState & PIN_DRIVER_CLOSE)) conflict = true;
+                        if (mask == PIN_DRIVER_CLOSE && (debState & PIN_DRIVER_OPEN))  conflict = true;
+                        if (mask == PIN_GUARD_OPEN   && (debState & PIN_GUARD_CLOSE))  conflict = true;
+                        if (mask == PIN_GUARD_CLOSE  && (debState & PIN_GUARD_OPEN))   conflict = true;
+
+                        if (conflict)
+                        {
+                            UART_Print("[INPUT] Conflicting buttons! Sending CONFLICT_STOP.\n");
+                        }
+                        else
+                        {
+                            if (mask == PIN_CLOSE_LIMIT)  UART_Print("[INPUT] Button pressed: CLOSE LIMIT\n");
+                            if (mask == PIN_OPEN_LIMIT)   UART_Print("[INPUT] Button pressed: OPEN LIMIT\n");
+                            if (mask == PIN_DRIVER_OPEN)  UART_Print("[INPUT] Button pressed: DRIVER OPEN\n");
+                            if (mask == PIN_DRIVER_CLOSE) UART_Print("[INPUT] Button pressed: DRIVER CLOSE\n");
+                            if (mask == PIN_GUARD_OPEN)   UART_Print("[INPUT] Button pressed: SECURITY OPEN\n");
+                            if (mask == PIN_GUARD_CLOSE)  UART_Print("[INPUT] Button pressed: SECURITY CLOSE\n");
+                        }
+
+                        GateEvent_t e = conflict ? EVT_CONFLICT_STOP : kBtns[i].pressEvt;
+                        xQueueSend(xEventQueue, &e, 0);
+
+                        if (kBtns[i].isLimit)
+                            xSemaphoreGive(xLimitSem);
+                    }
+                    else
+                    {
+                        debState &= ~mask;
+
+                        if (kBtns[i].sendRel)
+                        {
+                            if (mask == PIN_DRIVER_OPEN)  UART_Print("[INPUT] Button released: DRIVER OPEN\n");
+                            if (mask == PIN_DRIVER_CLOSE) UART_Print("[INPUT] Button released: DRIVER CLOSE\n");
+                            if (mask == PIN_GUARD_OPEN)   UART_Print("[INPUT] Button released: SECURITY OPEN\n");
+                            if (mask == PIN_GUARD_CLOSE)  UART_Print("[INPUT] Button released: SECURITY CLOSE\n");
+
+                            GateEvent_t e = kBtns[i].relEvt;
+                            xQueueSend(xEventQueue, &e, 0);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                debCnt[i] = 0U;
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+static void GateControlTask(void *pvParameters)
+{
+    GateState_t  state          = STATE_IDLE_CLOSED;
+    TickType_t   pressTime      = 0;
+    bool         guardInitiated = false;
+    GateEvent_t  evt;
+
+    SetState(state);
+    UART_Print("[GATE] Initial state: IDLE_CLOSED\n");
+
+    for (;;)
+    {
+        if (xSemaphoreTake(xObstacleSem, 0) == pdTRUE)
+        {
+            if (state == STATE_CLOSING)
+            {
+                GateEvent_t drain;
+                while (xQueueReceive(xEventQueue, &drain, 0) == pdTRUE) { }
+
+                state = STATE_REVERSING;
+                SetState(state);
+                UART_Print("[GATE] State -> REVERSING  (obstacle! reversing 0.5s, Green LED ON)\n");
+                SendLED(LED_CMD_GREEN);
+
+                vTaskDelay(pdMS_TO_TICKS(500));
+
+                state = STATE_STOPPED_MIDWAY;
+                SetState(state);
+                UART_Print("[GATE] State -> STOPPED_MIDWAY  (reverse complete, LEDs OFF)\n");
+                SendLED(LED_CMD_OFF);
+                guardInitiated = false;
+            }
+            continue;
+        }
+
+        if (xQueueReceive(xEventQueue, &evt, pdMS_TO_TICKS(50)) != pdTRUE)
+            continue;
+
+        switch (state)
+        {
+        case STATE_IDLE_CLOSED:
+            if (evt == EVT_GUARD_OPEN || evt == EVT_DRIVER_OPEN)
+            {
+                state          = STATE_OPENING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = (evt == EVT_GUARD_OPEN);
+                if (guardInitiated)
+                    UART_Print("[GATE] State -> OPENING  (Security, Green LED ON)\n");
+                else
+                    UART_Print("[GATE] State -> OPENING  (Driver, Green LED ON)\n");
+                SendLED(LED_CMD_GREEN);
+            }
+            break;
+
+        case STATE_IDLE_OPEN:
+            if (evt == EVT_GUARD_CLOSE || evt == EVT_DRIVER_CLOSE)
+            {
+                state          = STATE_CLOSING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = (evt == EVT_GUARD_CLOSE);
+                if (guardInitiated)
+                    UART_Print("[GATE] State -> CLOSING  (Security, Red LED ON)\n");
+                else
+                    UART_Print("[GATE] State -> CLOSING  (Driver, Red LED ON)\n");
+                SendLED(LED_CMD_RED);
+            }
+            break;
+
+        case STATE_OPENING:
+            switch (evt)
+            {
+            case EVT_OPEN_LIMIT:
+                state = STATE_IDLE_OPEN;
+                SetState(state);
+                UART_Print("[GATE] State -> IDLE_OPEN  (open limit reached, LEDs OFF)\n");
+                SendLED(LED_CMD_OFF);
+                break;
+
+            case EVT_DRIVER_OPEN_REL:
+            case EVT_GUARD_OPEN_REL:
+            {
+                uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - pressTime) * portTICK_PERIOD_MS);
+                if (heldMs >= HOLD_MS)
+                {
+                    state = STATE_STOPPED_MIDWAY;
+                    SetState(state);
+                    UART_Print("[GATE] State -> STOPPED_MIDWAY  (held then released while opening, LEDs OFF)\n");
+                    SendLED(LED_CMD_OFF);
+                }
+                break;
+            }
+
+            case EVT_GUARD_CLOSE:
+                state          = STATE_CLOSING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = true;
+                UART_Print("[GATE] State -> CLOSING  (Security overrides while opening, Red LED ON)\n");
+                SendLED(LED_CMD_RED);
+                break;
+
+            case EVT_DRIVER_CLOSE:
+                if (!guardInitiated)
+                {
+                    state = STATE_STOPPED_MIDWAY;
+                    SetState(state);
+                    UART_Print("[GATE] State -> STOPPED_MIDWAY  (Driver CLOSE while opening, LEDs OFF)\n");
+                    SendLED(LED_CMD_OFF);
+                }
+                else
+                {
+                    UART_Print("[GATE] Driver CLOSE ignored (Security has control)\n");
+                }
+                break;
+
+            case EVT_CONFLICT_STOP:
+                state = STATE_STOPPED_MIDWAY;
+                SetState(state);
+                UART_Print("[GATE] State -> STOPPED_MIDWAY  (conflict while opening, LEDs OFF)\n");
+                SendLED(LED_CMD_OFF);
+                break;
+
+            case EVT_OBSTACLE:    break;
+            case EVT_CLOSE_LIMIT: break;
+            default: break;
+            }
+            break;
+
+        case STATE_CLOSING:
+            switch (evt)
+            {
+            case EVT_CLOSE_LIMIT:
+                state = STATE_IDLE_CLOSED;
+                SetState(state);
+                UART_Print("[GATE] State -> IDLE_CLOSED  (closed limit reached, LEDs OFF)\n");
+                SendLED(LED_CMD_OFF);
+                break;
+
+            case EVT_DRIVER_CLOSE_REL:
+            case EVT_GUARD_CLOSE_REL:
+            {
+                uint32_t heldMs = (uint32_t)((xTaskGetTickCount() - pressTime) * portTICK_PERIOD_MS);
+                if (heldMs >= HOLD_MS)
+                {
+                    state = STATE_STOPPED_MIDWAY;
+                    SetState(state);
+                    UART_Print("[GATE] State -> STOPPED_MIDWAY  (held then released while closing, LEDs OFF)\n");
+                    SendLED(LED_CMD_OFF);
+                }
+                break;
+            }
+
+            case EVT_GUARD_OPEN:
+                state          = STATE_OPENING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = true;
+                UART_Print("[GATE] State -> OPENING  (Security overrides while closing, Green LED ON)\n");
+                SendLED(LED_CMD_GREEN);
+                break;
+
+            case EVT_DRIVER_OPEN:
+                if (!guardInitiated)
+                {
+                    state = STATE_STOPPED_MIDWAY;
+                    SetState(state);
+                    UART_Print("[GATE] State -> STOPPED_MIDWAY  (Driver OPEN while closing, LEDs OFF)\n");
+                    SendLED(LED_CMD_OFF);
+                }
+                else
+                {
+                    UART_Print("[GATE] Driver OPEN ignored (Security has control)\n");
+                }
+                break;
+
+            case EVT_OBSTACLE:
+                state = STATE_REVERSING;
+                SetState(state);
+                UART_Print("[GATE] State -> REVERSING  (obstacle! reversing 0.5s, Green LED ON)\n");
+                SendLED(LED_CMD_GREEN);
+                vTaskDelay(pdMS_TO_TICKS(500));
+                state = STATE_STOPPED_MIDWAY;
+                SetState(state);
+                UART_Print("[GATE] State -> STOPPED_MIDWAY  (reverse complete, LEDs OFF)\n");
+                SendLED(LED_CMD_OFF);
+                guardInitiated = false;
+                break;
+
+            case EVT_CONFLICT_STOP:
+                state = STATE_STOPPED_MIDWAY;
+                SetState(state);
+                UART_Print("[GATE] State -> STOPPED_MIDWAY  (conflict while closing, LEDs OFF)\n");
+                SendLED(LED_CMD_OFF);
+                break;
+
+            case EVT_OPEN_LIMIT: break;
+            default: break;
+            }
+            break;
+
+        case STATE_STOPPED_MIDWAY:
+            switch (evt)
+            {
+            case EVT_GUARD_OPEN:
+                state          = STATE_OPENING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = true;
+                UART_Print("[GATE] State -> OPENING  (Security OPEN from midway, Green LED ON)\n");
+                SendLED(LED_CMD_GREEN);
+                break;
+
+            case EVT_GUARD_CLOSE:
+                state          = STATE_CLOSING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = true;
+                UART_Print("[GATE] State -> CLOSING  (Security CLOSE from midway, Red LED ON)\n");
+                SendLED(LED_CMD_RED);
+                break;
+
+            case EVT_DRIVER_OPEN:
+                state          = STATE_OPENING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = false;
+                UART_Print("[GATE] State -> OPENING  (Driver OPEN from midway, Green LED ON)\n");
+                SendLED(LED_CMD_GREEN);
+                break;
+
+            case EVT_DRIVER_CLOSE:
+                state          = STATE_CLOSING;
+                SetState(state);
+                pressTime      = xTaskGetTickCount();
+                guardInitiated = false;
+                UART_Print("[GATE] State -> CLOSING  (Driver CLOSE from midway, Red LED ON)\n");
+                SendLED(LED_CMD_RED);
+                break;
+
+            case EVT_CONFLICT_STOP:
+                UART_Print("[GATE] Conflict ignored (already STOPPED_MIDWAY)\n");
+                break;
+
+            default: break;
+            }
+            break;
+
+        case STATE_REVERSING:
+            break;
+
+        default: break;
+        }
+    }
+}
+
+static void LEDTask(void *pvParameters)
+{
+    LedCmd_t cmd;
+    for (;;)
+    {
+        if (xQueueReceive(xLEDQueue, &cmd, portMAX_DELAY) == pdTRUE)
+            LED_Apply(cmd);
+    }
+}
+
+static void StatusTask(void *pvParameters)
+{
+    GateState_t lastPrinted = (GateState_t)-1;
+
+    for (;;)
+    {
+        GateState_t s = GetState();
+        TickType_t  d;
+
+        if (s != lastPrinted)
+        {
+            lastPrinted = s;
+            switch (s)
+            {
+            case STATE_IDLE_CLOSED:    UART_Print("[STATUS] Gate: FULLY CLOSED\n");    break;
+            case STATE_IDLE_OPEN:      UART_Print("[STATUS] Gate: FULLY OPEN\n");      break;
+            case STATE_OPENING:        UART_Print("[STATUS] Gate: OPENING\n");         break;
+            case STATE_CLOSING:        UART_Print("[STATUS] Gate: CLOSING\n");         break;
+            case STATE_STOPPED_MIDWAY: UART_Print("[STATUS] Gate: STOPPED MIDWAY\n");  break;
+            case STATE_REVERSING:      UART_Print("[STATUS] Gate: REVERSING\n");       break;
+            default: break;
+            }
+        }
+
+        switch (s)
+        {
+        case STATE_IDLE_CLOSED:
+            GPIO_PORTF_DATA_R &= ~LED_BLUE;
+            d = pdMS_TO_TICKS(500); break;
+
+        case STATE_IDLE_OPEN:
+            GPIO_PORTF_DATA_R |= LED_BLUE;
+            d = pdMS_TO_TICKS(500); break;
+
+        case STATE_OPENING:
+        case STATE_CLOSING:
+            GPIO_PORTF_DATA_R ^= LED_BLUE;
+            d = pdMS_TO_TICKS(150); break;
+
+        case STATE_STOPPED_MIDWAY:
+            GPIO_PORTF_DATA_R ^= LED_BLUE;
+            d = pdMS_TO_TICKS(600); break;
+
+        case STATE_REVERSING:
+            GPIO_PORTF_DATA_R ^= LED_BLUE;
+            d = pdMS_TO_TICKS(80);  break;
+
+        default:
+            d = pdMS_TO_TICKS(200); break;
+        }
+
+        vTaskDelay(d);
+    }
+}
+
+/* ============================================================
+ *  MAIN
+ * ============================================================ */
+int main(void)
+{
+    GPIO_Init();
+    UART_Init();
+
+    UART_Print("\n[BOOT] Smart Gate System starting...\n");
+
+    xEventQueue  = xQueueCreate(20, sizeof(GateEvent_t));
+    xLEDQueue    = xQueueCreate(5,  sizeof(LedCmd_t));
+    xObstacleSem = xSemaphoreCreateBinary();
+    xLimitSem    = xSemaphoreCreateBinary();
+    xStateMutex  = xSemaphoreCreateMutex();
+
+    if (!xEventQueue || !xLEDQueue || !xObstacleSem ||
+        !xLimitSem   || !xStateMutex)
+    {
+        UART_Print("[ERROR] RTOS object creation failed! Halting.\n");
+        for (;;) { }
+    }
+
+    UART_Print("[BOOT] All RTOS objects created OK.\n");
+    UART_Print("[BOOT] Starting scheduler...\n");
+
+    xTaskCreate(SafetyTask,      "Safety",   256, NULL, 4, NULL);
+    xTaskCreate(InputTask,       "Input",    512, NULL, 3, NULL);
+    xTaskCreate(GateControlTask, "GateCtrl", 512, NULL, 2, NULL);
+    xTaskCreate(LEDTask,         "LED",      256, NULL, 2, NULL);
+    xTaskCreate(StatusTask,      "Status",   256, NULL, 1, NULL);
+
+    vTaskStartScheduler();
+    for (;;) { }
+}
